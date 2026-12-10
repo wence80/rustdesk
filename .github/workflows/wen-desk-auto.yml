@@ -1,0 +1,220 @@
+name: WEN Desk automatico
+
+# Ogni lunedi controlla se RustDesk ha pubblicato una nuova versione ufficiale.
+# Se si', compila WEN Desk per Android da quella versione (server e chiave di casa gia' dentro)
+# e lo pubblica nella Release "wen-desk-android". La firma definitiva la mette il Proxmox di casa
+# (container wen-app): la chiave non e' mai su GitHub.
+
+on:
+  schedule:
+    - cron: "30 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      forza:
+        description: "Compila anche se la versione e' gia' stata fatta"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  WEN_SERVER: "192.168.0.233"
+  WEN_KEY: "PSaz8K6hnCpP7idsNod8OGPND89mVoeJHEnj+Q9lXb8="
+
+jobs:
+  versione:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      fai: ${{ steps.v.outputs.fai }}
+    steps:
+      - id: v
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=$(gh api repos/rustdesk/rustdesk/releases/latest --jq .tag_name)
+          fatto=$(gh release view wen-desk-android --repo ${{ github.repository }} --json body --jq .body 2>/dev/null | grep -o 'base: [^ ]*' | cut -d' ' -f2 || true)
+          echo "ultima RustDesk: $tag - gia' compilata: $fatto"
+          echo "tag=$tag" >> $GITHUB_OUTPUT
+          if [ "$tag" != "$fatto" ] || [ "${{ inputs.forza }}" = "true" ]; then echo "fai=si" >> $GITHUB_OUTPUT; else echo "fai=no" >> $GITHUB_OUTPUT; fi
+
+  bridge:
+    needs: versione
+    if: needs.versione.outputs.fai == 'si'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.versione.outputs.tag }}
+          submodules: recursive
+      - name: Versioni usate da RustDesk per il bridge
+        run: |
+          python3 - <<'PY' >> $GITHUB_ENV
+          import yaml
+          w = yaml.safe_load(open(".github/workflows/bridge.yml"))
+          env = w.get("env", {})
+          job = w["jobs"]["generate_bridge"]["strategy"]["matrix"]["job"][0]
+          print("RUST_VERSION=%s" % env["RUST_VERSION"])
+          print("CARGO_EXPAND_VERSION=%s" % env["CARGO_EXPAND_VERSION"])
+          print("FLUTTER_RUST_BRIDGE_VERSION=%s" % env["FLUTTER_RUST_BRIDGE_VERSION"])
+          print("BRIDGE_FLUTTER=%s" % job["flutter-version"])
+          PY
+          cat $GITHUB_ENV
+      - name: Prerequisiti
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang cmake curl gcc git g++ libclang-dev libgtk-3-dev llvm-dev nasm ninja-build pkg-config wget
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-unknown-linux-gnu
+          components: "rustfmt"
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.BRIDGE_FLUTTER }}
+      - name: Bridge
+        shell: bash
+        run: |
+          cargo install cargo-expand --version ${{ env.CARGO_EXPAND_VERSION }} --locked
+          cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
+          if [ -f .github/patches/flutter_3.22_bridge_pubspec.lock.diff ] && [ "$BRIDGE_FLUTTER" = "3.22.3" ]; then
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+            git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
+            (cd flutter && flutter pub get --enforce-lockfile)
+          else
+            sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
+            (cd flutter && flutter pub get)
+          fi
+          ~/.cargo/bin/flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --c-output ./flutter/macos/Runner/bridge_generated.h
+          cp ./flutter/macos/Runner/bridge_generated.h ./flutter/ios/Runner/bridge_generated.h
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bridge-artifact
+          path: |
+            ./src/bridge_generated.rs
+            ./src/bridge_generated.io.rs
+            ./flutter/lib/generated_bridge.dart
+            ./flutter/lib/generated_bridge.freezed.dart
+            ./flutter/macos/Runner/bridge_generated.h
+            ./flutter/ios/Runner/bridge_generated.h
+
+  android:
+    needs: [versione, bridge]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
+        with:
+          tool-cache: false
+          android: false
+          dotnet: true
+          haskell: true
+          large-packages: false
+          docker-images: true
+          swap-storage: false
+      - name: Dipendenze
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake curl gcc-multilib git g++ g++-multilib libayatana-appindicator3-dev libasound2-dev libc6-dev libclang-dev libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgtk-3-dev libpulse-dev libva-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev llvm-dev nasm ninja-build openjdk-17-jdk-headless pkg-config tree wget
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: rustdesk/rustdesk
+          ref: ${{ needs.versione.outputs.tag }}
+          submodules: recursive
+      - name: Versioni usate da RustDesk per Android
+        run: |
+          python3 - <<'PY' >> $GITHUB_ENV
+          import yaml
+          env = yaml.safe_load(open(".github/workflows/flutter-build.yml")).get("env", {})
+          for k in ("RUST_VERSION", "CARGO_NDK_VERSION", "NDK_VERSION", "VCPKG_COMMIT_ID", "VERSION"):
+              print("%s=%s" % (k, env[k]))
+          print("ANDROID_FLUTTER_VERSION=%s" % env.get("ANDROID_FLUTTER_VERSION", env.get("FLUTTER_VERSION")))
+          PY
+          cat $GITHUB_ENV
+      - name: WEN Desk - server, chiave e nome
+        shell: bash
+        run: |
+          CFG=libs/hbb_common/src/config.rs
+          sed -i "s|^pub const RENDEZVOUS_SERVERS: &\[&str\] = &\[.*\];|pub const RENDEZVOUS_SERVERS: \&[\&str] = \&[\"$WEN_SERVER\"];|" $CFG
+          sed -i "s|^pub const RS_PUB_KEY: &str = \".*\";|pub const RS_PUB_KEY: \&str = \"$WEN_KEY\";|" $CFG
+          grep -q "\"$WEN_SERVER\"" $CFG && grep -q "$WEN_KEY" $CFG
+          sed -i 's|android:label="RustDesk"|android:label="WEN Desk"|' flutter/android/app/src/main/AndroidManifest.xml
+          sed -i 's|<string name="app_name">RustDesk</string>|<string name="app_name">WEN Desk</string>|' flutter/android/app/src/main/res/values/strings.xml
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
+      - name: Patch flutter
+        run: |
+          cd $(dirname $(dirname $(which flutter)))
+          p=${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if [ "$ANDROID_FLUTTER_VERSION" = "3.24.5" ] && [ -f "$p" ]; then git apply "$p"; fi
+      - name: Pacchetti flutter
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile || flutter pub get
+      - uses: nttld/setup-ndk@ed92fe6cadad69be94a966a7ee3271275e62f779 # v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
+        with:
+          vcpkgDirectory: /opt/artifacts/vcpkg
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
+          doNotCache: true
+      - name: Dipendenze vcpkg
+        shell: bash
+        env:
+          VCPKG_BINARY_SOURCES: clear
+        run: ./flutter/build_android_deps.sh arm64-v8a
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: "rustfmt"
+      - name: Libreria RustDesk
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
+          ./flutter/ndk_arm64.sh
+          mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
+          cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
+      - name: APK
+        shell: bash
+        env:
+          JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
+          sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
+          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          cp ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/
+          cd flutter
+          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ../WEN-Desk-Android-arm64.apk
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: WEN-Desk-Android
+          path: WEN-Desk-Android-arm64.apk
+
+  pubblica:
+    needs: [versione, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: WEN-Desk-Android
+          path: apk
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete wen-desk-android -y --cleanup-tag --repo ${{ github.repository }} || true
+          gh release create wen-desk-android apk/WEN-Desk-Android-arm64.apk --repo ${{ github.repository }} --target ${{ github.sha }} --title "WEN Desk Android" --notes "WEN Desk per Android (server di casa e chiave gia' configurati). base: ${{ needs.versione.outputs.tag }} . La firma definitiva la mette il Proxmox di casa (wen-app)."
