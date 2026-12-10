@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 env:
-  WEN_SERVER: "192.168.0.233"
+  WEN_SERVER: "185.55.211.147"
   WEN_KEY: "PSaz8K6hnCpP7idsNod8OGPND89mVoeJHEnj+Q9lXb8="
 
 jobs:
@@ -217,4 +217,4 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete wen-desk-android -y --cleanup-tag --repo ${{ github.repository }} || true
-          gh release create wen-desk-android apk/WEN-Desk-Android-arm64.apk --repo ${{ github.repository }} --target ${{ github.sha }} --title "WEN Desk Android" --notes "WEN Desk per Android (server di casa e chiave gia' configurati). base: ${{ needs.versione.outputs.tag }} . La firma definitiva la mette il Proxmox di casa (wen-app)."
+          gh release create wen-desk-android apk/WEN-Desk-Android-arm64.apk --repo ${{ github.repository }} --target ${{ github.sha }} --title "WEN Desk Android" --notes "WEN Desk per Android (server WEN Desk tramite IP pubblico di casa, funziona anche senza VPN). base: ${{ needs.versione.outputs.tag }} . La firma definitiva la mette il Proxmox di casa (wen-app)."
